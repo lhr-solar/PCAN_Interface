@@ -21,7 +21,7 @@ done
 
 REPO="$(cd "$(dirname "$0")/../2027-Firmware" && pwd)"
 SRC="$REPO/firmware/platform/tests/Src/${TEST}_test.c"
-PROG="$(command -v STM32_Programmer_CLI || echo /Applications/STMicroelectronics/STM32Cube/STM32CubeProgrammer/STM32CubeProgrammer.app/Contents/Resources/bin/STM32_Programmer_CLI)"
+MAP="$REPO/firmware/platform/build/App.map"
 [[ -f "$SRC" ]] || { echo "No test called $TEST ($SRC not found)"; exit 1; }
 
 dfu_present() {   # STM32 bootloader, USB 0483:df11
@@ -34,18 +34,36 @@ dfu_present() {   # STM32 bootloader, USB 0483:df11
         return 1
     fi
 }
-in_shell() { (cd "$REPO" && nix develop -c bash -c "cd firmware/platform && $1" 2>&1 \
-    | grep -v -E "^warning: Git tree|nix_hook|^Dev environment|^ARM cross"); }
+
+# Run a make target in the firmware's nix shell with its output in $LOG. If it fails, show the
+# end of the output and stop, so a failed step never falls through to flashing.
+LOG="$(mktemp "${TMPDIR:-/tmp}/flash_board.XXXXXX")"
+run_step() {
+    if ! (cd "$REPO" && nix develop -c bash -c "cd firmware/platform && $2") >"$LOG" 2>&1; then
+        grep -v -E "^warning: Git tree|nix_hook|^Dev environment|^ARM cross" "$LOG" | tail -25
+        echo
+        echo "$1 failed. Nothing was flashed. Full output: $LOG"
+        exit 1
+    fi
+}
 
 echo "== Building $TEST"
-in_shell "make TEST=$TEST" | grep -E "error|warning:|Linking" || true
-[[ -f "$REPO/firmware/platform/build/App.bin" ]] || { echo "Build failed"; exit 1; }
+run_step "The build" "make TEST=$TEST"
+grep -v "^warning: Git tree" "$LOG" | grep -E "error|warning:" || true
+# build/ keeps the last binary, whatever test it was: make sure this one is the test asked for.
+grep -qF "tests/Src/${TEST}_test.c" "$MAP" 2>/dev/null || {
+    echo "The build finished, but App.bin is not the $TEST test. Nothing was flashed."
+    echo "Full output: $LOG"
+    exit 1
+}
 
 if [[ "$METHOD" == stlink ]]; then
     echo "== Flashing through the ST-Link"
-    in_shell "make flash" | tail -5
+    run_step "Flashing" "make flash"
+    tail -5 "$LOG"
     echo
-    echo "Done. The board resets and runs the test."
+    echo "Done. The board resets and runs the test (if the boot switch is on BOOT, flip it to"
+    echo "NORMAL and press reset). Then: bustest"
     exit 0
 fi
 
@@ -59,14 +77,23 @@ if ! dfu_present; then
 fi
 
 echo "== Flashing over USB"
-in_shell "make flash-usb" | grep -E "Device name|File download complete|verified|ERROR|Error|✅|❌" || true
-
-# Start it now so it can be tested right away; this lasts until the next reset.
-"$PROG" -c port=usb1 -s 0x08000000 >/dev/null 2>&1 || true
+run_step "Flashing" "make flash-usb"
+grep -E "Device name|File download complete|verified|✅" "$LOG" || true
+grep -q "Download verified successfully" "$LOG" || {
+    echo "The flash did not verify. Full output: $LOG"
+    exit 1
+}
 
 echo
-echo "== Flashed and running."
-echo "   Now flip the boot switch back to NORMAL. Otherwise the next reset or power cycle"
-echo "   starts the bootloader instead of the test."
+echo "== Flashed. To start it:"
+echo "   1. Flip the boot switch back to NORMAL."
+echo "   2. Press reset."
+echo "   Waiting for the board to leave the bootloader..."
+# Gone for 2 s in a row: a reset with the switch still on BOOT drops off USB only briefly.
+gone=0
+while (( gone < 4 )); do
+    if dfu_present; then gone=0; else gone=$((gone + 1)); fi
+    sleep 0.5
+done
 echo
-echo "   Then: bustest"
+echo "== The board is running $TEST. Now: bustest"
